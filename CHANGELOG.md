@@ -18,4 +18,5 @@
 - 平台 WebUI 配置项与中文提示完整；`webhook_uuid` 自动生成并写入 AstrBot 配置。
 - 52 个 pytest 用例通过（在 AstrBot 4.30.5 源码核心环境、未连接真实猿媒服务的隔离条件）。
 - 配套猿媒服务端补丁（独立分支）：`message.received` 增加 `atMe`，并透传入站 `atList`。
+- 发布主体为 **APETD**（插件 ID `APETD/astrbot_plugin_yuanmei`），公开仓库 <https://github.com/APETD/astrbot_plugin_yuanmei>，已提交 AstrBot 官方插件市场 v0.1.0 审核。
 - 已知边界：入站仍交给 AstrBot 内存事件队列，0.1.0 不含持久化入站 inbox；`unique_session` 对该适配器不生效。

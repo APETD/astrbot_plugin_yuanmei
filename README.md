@@ -4,6 +4,11 @@
 
 > 适配 AstrBot **4.30.5**，建议 AstrBot `>=4.30.5,<5`。本插件不复制、不修改 AstrBot 源码。
 
+- 插件市场 ID：`APETD/astrbot_plugin_yuanmei`
+- 源码仓库：<https://github.com/APETD/astrbot_plugin_yuanmei>
+- 发布主体：APETD（猿媒BOT）
+- 市场状态：**已向 AstrBot 官方插件市场提交 v0.1.0 审核（审核中）**；审核通过后可直接在 AstrBot WebUI 的插件市场搜索「猿媒BOT」安装。
+
 ## 能力
 
 - 接收猿媒 `message.received` 签名 Webhook，验签、校验时间戳、按 `eventId` 持久去重，毫秒级返回 2xx。
@@ -52,13 +57,21 @@ POST https://chatbot.apetd.com/api/v1/open/send
 
 ## 安装
 
-### 方式一：WebUI 上传
+### 方式一：AstrBot 插件市场（审核通过后）
 
-1. 下载发布包 `astrbot_plugin_yuanmei-0.1.0.zip`。
+1. 打开 AstrBot WebUI → `插件` → 插件市场。
+2. 搜索 **猿媒BOT** 或插件 ID `APETD/astrbot_plugin_yuanmei`。
+3. 点击安装并启用，然后按下方步骤配置平台。
+
+> 当前状态：v0.1.0 已提交 AstrBot Cloud 审核，市场列表尚未出现条目；审核通过后本方式即可使用。也可先用下面的 ZIP 上传。
+
+### 方式二：WebUI 上传 ZIP
+
+1. 从 [GitHub Releases](https://github.com/APETD/astrbot_plugin_yuanmei/releases) 或本项目交付目录获取 `astrbot_plugin_yuanmei-0.1.0.zip`。
 2. 打开 AstrBot WebUI → `插件` → `安装插件` → 上传 ZIP。
 3. 启用 `猿媒BOT` 插件并重载。
 
-### 方式二：手工安装
+### 方式三：手工安装
 
 把 `astrbot_plugin_yuanmei/` 整个目录放到：
 
@@ -317,6 +330,8 @@ ruff format --check .
 未在本次开发中完成的外部验收：真实猿媒工作空间与真实企业微信外部群的联调、线上 HTTPS 回调链路、真实模型回复与运营配额。上线前请按上面的配置步骤逐项验收。
 
 配套的猿媒服务端补丁已通过 `ai/astrbot-yuanmei-bridge` 分支合入猿媒仓库本地 `main`（提交 `74d5e39`；工作树在 `02_猿媒BOT_SaaS测试系统`）。补丁内容：`message.received` 增加 `atMe`、入站 `atList` 落库并透传、`docs/public/developer.md` 更新。该提交尚需按正常发布流程推送/部署到生产后，线上猿媒才会开始发送 `atMe`；本次开发没有执行生产发布。
+
+插件发布信息：源码公开托管于 [`APETD/astrbot_plugin_yuanmei`](https://github.com/APETD/astrbot_plugin_yuanmei)（提交 `73c9a13`，tag `v0.1.0`），已在 [AstrBot Cloud](https://cloud.astrbot.app/plugin/APETD/astrbot_plugin_yuanmei) 以插件 ID `APETD/astrbot_plugin_yuanmei` 提交审核；审核结果以 AstrBot Cloud 页面为准。
 
 ---
 
