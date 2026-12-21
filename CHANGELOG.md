@@ -1,0 +1,21 @@
+# 更新日志
+
+## 0.1.0 — 2026-12-22
+
+首个可分发版本。
+
+- 新增 AstrBot 平台适配器 `yuanmei`，适配 AstrBot 4.30.5。
+- 接入猿媒 `message.received` 签名 Webhook：原始字节 HMAC 校验、时间戳窗口、`eventId` SQLite 持久去重、快速 2xx。
+- 猿媒消息 → AstrBot 文本/图片事件映射；`atMe`/旧版 `@机器人名` 转 `At` 以支持企业微信外部群 @ 唤醒。
+- AstrBot 回复 → 猿媒 `/api/v1/open/send`：文本 UTF-16 安全分段、群 @、图片 `/api/v1/open/upload` 后发送、流式合并。
+- 本地 SQLite outbox：稳定 `Idempotency-Key`、可重试失败退避、永久失败隔离、24 小时幂等窗口保护、重启恢复。
+- 可靠发送：整条回复先全部落盘再等待回执；首段超时不影响后续分段；图片上传失败不阻断后续文本。
+- 默认最多 10 次发送尝试，指数退避（5s 起、上限 300s，尊重 `Retry-After`），覆盖猿媒 100 条队列的排空窗口；HTTP 400 仅对“队列满/容量不足”重试。
+- 2xx 非 JSON/缺 `ok`/缺 `messageId` 不再误判为成功；重复请求的 `failed/uncertain/blocked/simulated` 不记 sent、不自动重发。
+- 修正 24 小时幂等窗口按首次尝试计时；首次尝试前排队超时仍可发送。outbox 与状态库按实例隔离，文件名带哈希避免碰撞。
+- 强制 HTTPS API 地址（本机调试例外）；增加 `Content-Length` 预检查；终态 outbox 定期清理。
+- 支持 `send_by_session` 主动发送。
+- 平台 WebUI 配置项与中文提示完整；`webhook_uuid` 自动生成并写入 AstrBot 配置。
+- 52 个 pytest 用例通过（在 AstrBot 4.30.5 源码核心环境、未连接真实猿媒服务的隔离条件）。
+- 配套猿媒服务端补丁（独立分支）：`message.received` 增加 `atMe`，并透传入站 `atList`。
+- 已知边界：入站仍交给 AstrBot 内存事件队列，0.1.0 不含持久化入站 inbox；`unique_session` 对该适配器不生效。
