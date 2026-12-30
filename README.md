@@ -153,14 +153,11 @@ https://<你的AstrBot公网域名>/api/platform/webhook/<webhook_uuid>
    - 到猿媒工作台消息记录核对 `pending/accepted/failed` 状态。
 5. 确认群里收到 AstrBot 的回复。
 
-**关于 @ 触发的两种工作方式：**
+**群聊 @ 触发方式**
 
-- **推荐：猿媒回调带 `atMe: true`（需要猿媒服务端包含我们的配套补丁）**  
-  插件会把 `atMe` 转成 `At(qq=robotId)`，从而满足 AstrBot 的群聊唤醒条件。适配器**不会**对没有 @ 的普通群消息伪造 @。  
-  仓库中配套的猿媒服务端改动位于分支 `ai/astrbot-yuanmei-bridge`：`message.received` 增加 `atMe`，入站 `atList` 不再丢失，并在 `docs/public/developer.md` 有说明。**未部署该补丁的旧版猿媒不会发 `atMe`。**
-- **旧版猿媒的兼容方式**：如果上游消息正文里仍带 `@机器人名`，插件也能识别（主要覆盖 Windows 挂机链路）；如果某条链路把 @ 从正文剥离且没有 `atMe`，则无法猜出是否 @ 了机器人，此时请用：
-  - AstrBot 的唤醒前缀（例如在 AstrBot 设置 `wake_prefix` 为 `/`，群里发 `/问题`）；或
-  - `群消息触发策略 = 指定会话全部消息` 且同时设置 `允许接入的会话 ID` 白名单。**选了 all 但白名单为空时插件会回退到安全模式，不会自动回复全部群。**
+- **新版回调**带 `atMe: true` 时，插件会生成 `At(qq=robotId)`，满足 AstrBot 的群聊唤醒条件。
+- **旧版回调**有时发送 `atMe: false`，但 `atList` 已经包含机器人本人的企业微信成员 ID。在 AstrBot 的猿媒BOT 适配器设置中填写 `机器人企微成员 ID`，每行一项，格式为 `robotId=企微成员ID`，如 `bot-1=wm-robot-1`。请用机器人账号资料核对右侧的 `user_id` 或 `uin`。插件按回调的 `robotId` 选择对应的配置，并与 `atList` 中的成员 ID 精确比较。
+- **仅保留正文 @ 的旧版链路**（如部分 Windows 挂机链路）在 `atList` 为空或缺失时，可通过正文中的 `@机器人名` 唤醒，机器人名后接空白或行尾。如果回调缺少可用的 @ 信息，可以用 AstrBot 的唤醒前缀（例如 `/问题`），或者对白名单会话启用 `指定会话全部消息`。
 - 私聊（`S:` 会话）在 AstrBot 中按私聊处理，默认不需要 @ 或前缀即可唤醒。
 
 ### 第 5 步：避免两个机器人同时回复
@@ -184,6 +181,7 @@ https://<你的AstrBot公网域名>/api/platform/webhook/<webhook_uuid>
 | `yuanmei_webhook_secret` | 空 | 猿媒事件回调的 `whsec_...` 签名密钥 |
 | `yuanmei_account_id` | 空 | 非空时只接受该 `accountId` 的回调 |
 | `yuanmei_allowed_robot_ids` | `[]` | 为空不限制；非空时只接受这些 `robotId` |
+| `yuanmei_robot_mention_ids` | `[]` | 旧版回调兼容配置，每项为 `robotId=企微成员ID` |
 | `yuanmei_allowed_conversation_ids` | `[]` | 为空不限制；非空时只接受这些 `R:...` / `S:...`；**all 模式必须非空** |
 | `yuanmei_group_trigger_mode` | `mention_or_wake` | `mention_or_wake`：交给 AstrBot 的默认唤醒（@/前缀）；`all`：仅白名单群内所有消息都唤醒 |
 | `yuanmei_text_chunk_size` | `1800` | 文本分段上限（UTF-16 单位），200～2000；猿媒 API 硬上限 2000 |
@@ -292,7 +290,7 @@ server {
 | 返回 503 | AstrBot 尚未填 `yuanmei_webhook_secret`（先保存猿媒回调，复制密钥到 AstrBot，再保存/重载） |
 | 返回 200 但群里没回复 | 看 AstrBot 日志是否进入队列 / 是否被唤醒 / 模型是否有输出；看猿媒消息记录和投递日志是否有 `messageId`；确认没有设置错误的 `allowed_*` 白名单；确认 `yuanmei_api_token` 有效且有 `send` 权限 |
 | 测试事件没回复 | 正常：`webhook.test` 只验签并 200，不调用模型 |
-| 群 @ 机器人没反应，普通消息也没反应 | 确认猿媒回调的 `atMe` 是否为 true（补丁是否已部署）、`allowed_robot_ids`/`allowed_conversation_ids` 是否漏了该机器/会话、AstrBot 默认的群唤醒策略是否满足；临时可在白名单会话上用 `wake_prefix` 或 `all` 模式验证 |
+| 群 @ 机器人没反应，普通消息也没反应 | 检查回调的 `atMe` 是否为 `true`。如果使用旧版回调，核对 `atList` 和 `yuanmei_robot_mention_ids` 中的成员 ID。再核对机器人和会话白名单，以及 AstrBot 的群唤醒策略 |
 | 群里出现两条回答 | 猿媒侧该群的原 AI/关键词规则仍在跑；停用它们，或只让一套系统处理该群 |
 | 发送日志有 `pending` / 群里延迟收到 | 猿媒的发送队列不是即投；同一机器人 ~10 秒/条。到猿媒工作台看最终状态，必要时查 `/api/v1/open/send/status` |
 | 日志出现 `uncertain` | 不要自动重发！按猿媒建议先核对发送状态/消息是否已到群，确认未送达再人工处理 |
@@ -313,10 +311,10 @@ ruff check .
 ruff format --check .
 ```
 
-当前测试覆盖（0.1.0，52 个用例）：
+测试覆盖范围如下。
 
 - 猿媒签名/时间戳/原始 body 校验、错误签名/过期/缺密钥/错误方法；
-- 入站字段映射、`atMe` 转 `At` 唤醒、图片映射、私聊/群聊类型、`webhook.test` 与出站事件忽略；
+- 入站字段映射、显式 `atMe` 和旧版 `atList` 转 `At` 唤醒、@ 他人及昵称前缀防误触、图片映射、私聊/群聊类型、`webhook.test` 与出站事件忽略；
 - 账号/机器人/会话白名单、触发策略 `mention_or_wake` / `all` 的安全回退；
 - `eventId` 重试去重、SQLite 去重 TTL、outbox 幂等键/重试/永久失败、实例隔离、首次尝试时间/24 小时窗口；
 - 文本分段（UTF-16、emoji、标点优先）、`@` 仅群内、`AtAll` 忽略；
@@ -328,8 +326,6 @@ ruff format --check .
 - `event.send` 与 `send_by_session` 的 key/目标路由。
 
 未在本次开发中完成的外部验收：真实猿媒工作空间与真实企业微信外部群的联调、线上 HTTPS 回调链路、真实模型回复与运营配额。上线前请按上面的配置步骤逐项验收。
-
-配套的猿媒服务端补丁已通过 `ai/astrbot-yuanmei-bridge` 分支合入猿媒仓库本地 `main`（提交 `74d5e39`；工作树在 `02_猿媒BOT_SaaS测试系统`）。补丁内容：`message.received` 增加 `atMe`、入站 `atList` 落库并透传、`docs/public/developer.md` 更新。该提交尚需按正常发布流程推送/部署到生产后，线上猿媒才会开始发送 `atMe`；本次开发没有执行生产发布。
 
 插件发布信息：源码公开托管于 [`APETD/astrbot_plugin_yuanmei`](https://github.com/APETD/astrbot_plugin_yuanmei)（提交 `73c9a13`，tag `v0.1.0`），已于 2026-12-22 通过审核并在 [AstrBot Cloud 官方插件市场](https://cloud.astrbot.app/plugin/APETD/astrbot_plugin_yuanmei) 上架（插件 ID `APETD/astrbot_plugin_yuanmei`，官方 `plugins.json` 记录版本 `0.1.0`）。
 

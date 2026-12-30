@@ -53,6 +53,7 @@ MAX_AT_USER_IDS = 50
 IDEMPOTENCY_WINDOW_SECONDS = 24 * 60 * 60
 TIMESTAMP_TOLERANCE_SECONDS = 300
 MAX_POLL_INTERVAL_SECONDS = 0.5
+AT_ALL_IDS = {"0", "all", "@all", "notify@all"}
 
 YUANMEI_DEFAULT_CONFIG: dict[str, Any] = {
     "unified_webhook_mode": True,
@@ -62,6 +63,7 @@ YUANMEI_DEFAULT_CONFIG: dict[str, Any] = {
     "yuanmei_webhook_secret": "",
     "yuanmei_account_id": "",
     "yuanmei_allowed_robot_ids": [],
+    "yuanmei_robot_mention_ids": [],
     "yuanmei_allowed_conversation_ids": [],
     "yuanmei_group_trigger_mode": "mention_or_wake",
     "yuanmei_text_chunk_size": DEFAULT_TEXT_CHUNK_CHARS,
@@ -101,6 +103,12 @@ YUANMEI_CONFIG_METADATA: dict[str, dict[str, Any]] = {
         "items": {"type": "string"},
         "hint": "为空表示不额外限制。一个工作空间有多个机器人时，用于只让指定机器人交给 AstrBot。",
     },
+    "yuanmei_robot_mention_ids": {
+        "description": "机器人企微成员 ID（兼容旧版回调，可选）",
+        "type": "list",
+        "items": {"type": "string"},
+        "hint": "每项为 robotId=企微成员ID，分别填写猿媒机器人 ID 和该机器人本人的企微成员 ID（如 user_id 或 uin）。新版回调正确发送 atMe 时留空即可。",
+    },
     "yuanmei_allowed_conversation_ids": {
         "description": "允许接入的会话 ID（可选）",
         "type": "list",
@@ -112,7 +120,7 @@ YUANMEI_CONFIG_METADATA: dict[str, dict[str, Any]] = {
         "type": "string",
         "options": ["mention_or_wake", "all"],
         "labels": ["@机器人或唤醒前缀", "指定会话全部消息"],
-        "hint": "默认等同 AstrBot 群聊唤醒规则：@机器人（需猿媒 atMe 透传）或唤醒前缀。选 all 时必须在白名单里指定会话，否则不生效。",
+        "hint": "默认等同 AstrBot 群聊唤醒规则：@机器人或唤醒前缀。选 all 时必须在白名单里指定会话，否则不生效。",
     },
     "yuanmei_text_chunk_size": {
         "description": "文本分段上限（UTF-16 字符）",
@@ -297,45 +305,45 @@ def _as_id_list(value: Any) -> list[str]:
     return result
 
 
-def _at_items(payload: dict[str, Any]) -> list[str]:
-    raw = payload.get("atList")
-    if not isinstance(raw, list):
-        return []
-    values: list[str] = []
-    for entry in raw:
-        if isinstance(entry, str):
-            values.append(entry)
-        elif isinstance(entry, dict):
-            for key in ("uin", "user_id", "userid", "wxid", "id", "openid", "name"):
-                value = entry.get(key)
-                if value is not None and str(value).strip():
-                    values.append(str(value).strip())
+def _mention_id(value: Any) -> str:
+    if isinstance(value, str) or type(value) is int:
+        return str(value).strip()
+    return ""
+
+
+def _at_ids(entries: list[Any]) -> set[str]:
+    values: set[str] = set()
+    for entry in entries:
+        member_id = _mention_id(entry)
+        if isinstance(entry, dict):
+            for key in ("uin", "user_id", "userId", "userid", "wxid", "id", "openid"):
+                member_id = _mention_id(entry.get(key))
+                if member_id:
                     break
+        if member_id and member_id.casefold() not in AT_ALL_IDS:
+            values.add(member_id)
     return values
 
 
-def is_at_me(payload: dict[str, Any]) -> bool:
-    """Best-effort @me detection across old and new Yuanmei payloads.
-
-    New/patched Yuanmei payloads carry an explicit ``atMe`` boolean.  For
-    compatibility, also accept an atList containing the robot id/name and the
-    common Windows-gateway form where the text still contains ``@robotName``.
-    iPad gateways strip @ from content, so for them ``atMe`` is the reliable
-    signal and the platform side must emit it.
-    """
+def is_at_me(payload: dict[str, Any], *, mention_user_id: str = "") -> bool:
+    """Recognize explicit @me, legacy member IDs, and text-only Windows mentions."""
 
     for key in ("atMe", "at_me", "atSelf"):
         if payload.get(key) is True:
             return True
-    robot_id = str(payload.get("robotId") or "")
-    robot_name = str(payload.get("robotName") or "")
-    at_values = _at_items(payload)
-    if robot_id and robot_id in at_values:
-        return True
-    if robot_name and robot_name in at_values:
-        return True
+    at_list = payload.get("atList")
+    if isinstance(at_list, list) and at_list:
+        robot_id = str(payload.get("robotId") or "").strip()
+        own_ids = {robot_id, mention_user_id} - {""}
+        return not own_ids.isdisjoint(_at_ids(at_list))
+
+    robot_name = str(payload.get("robotName") or "").strip()
     content = payload.get("content")
-    return bool(robot_name and isinstance(content, str) and f"@{robot_name}" in content)
+    return bool(
+        robot_name
+        and isinstance(content, str)
+        and re.search(rf"(?<![\w@])@{re.escape(robot_name)}(?=\s|$)", content)
+    )
 
 
 def _parse_timestamp(value: Any) -> int:
@@ -388,6 +396,13 @@ class YuanmeiPlatformAdapter(Platform):
         self._allowed_robot_ids = set(
             _as_id_list(self.config.get("yuanmei_allowed_robot_ids"))
         )
+        self._robot_mention_ids: dict[str, str] = {}
+        for entry in _as_id_list(self.config.get("yuanmei_robot_mention_ids")):
+            robot_id, _, member_id = entry.partition("=")
+            robot_id = robot_id.strip()
+            member_id = member_id.strip()
+            if robot_id and member_id and member_id.casefold() not in AT_ALL_IDS:
+                self._robot_mention_ids[robot_id] = member_id
         self._allowed_conversation_ids = _as_id_list(
             self.config.get("yuanmei_allowed_conversation_ids")
         )
@@ -706,11 +721,13 @@ class YuanmeiPlatformAdapter(Platform):
                 group_name=conversation_name or None,
             )
 
-        at_me = is_at_me(payload)
+        at_me = is_group and is_at_me(
+            payload, mention_user_id=self._robot_mention_ids.get(robot_id, "")
+        )
         abm.message = []
         if msgtype == "text":
             text = str(payload.get("content") or "")
-            if is_group and at_me:
+            if at_me:
                 # AstrBot's waking stage matches At.qq against self_id.  Using
                 # robotId here makes an explicit Yuanmei atMe survive that
                 # check even when iPad has stripped "@name" from content.
@@ -719,7 +736,7 @@ class YuanmeiPlatformAdapter(Platform):
             abm.message_str = text
         elif msgtype == "image":
             image_url = str(payload.get("imageUrl") or "").strip()
-            if is_group and at_me:
+            if at_me:
                 abm.message.append(At(qq=robot_id, name=robot_name or None))
             abm.message.append(Image.fromURL(image_url))
             abm.message_str = ""

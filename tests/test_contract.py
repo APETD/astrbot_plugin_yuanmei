@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import yaml
+from astrbot_plugin_yuanmei import __version__
 
 
 def test_metadata_yaml_has_required_fields():
@@ -11,7 +12,7 @@ def test_metadata_yaml_has_required_fields():
     assert metadata["name"] == "astrbot_plugin_yuanmei"
     assert metadata["author"] == "APETD"
     assert metadata["repo"] == "https://github.com/APETD/astrbot_plugin_yuanmei"
-    assert metadata["version"] == "0.1.0"
+    assert metadata["version"] == __version__ == "0.1.1"
     assert metadata["desc"]
     assert metadata["category"] == "platform_adapter"
     assert metadata["astrbot_version"] == ">=4.30.5,<5"

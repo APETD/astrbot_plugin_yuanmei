@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 
+import pytest
 from astrbot_plugin_yuanmei.yuanmei_adapter import (
     detect_image_mime,
     is_at_me,
@@ -106,6 +107,40 @@ def test_at_me_explicit_legacy_and_text_fallbacks():
         is_at_me({"robotId": "bot1", "robotName": "课程顾问", "content": "没有at"})
         is False
     )
+
+
+@pytest.mark.parametrize(
+    ("at_list", "content", "expected"),
+    [
+        (["123456"], "课程怎么收费", True),
+        ([{"user_id": "123456"}], "课程怎么收费", True),
+        ([{"userId": "123456"}], "课程怎么收费", True),
+        ([{"uin": 123456}], "课程怎么收费", True),
+        (["1234567"], "课程怎么收费", False),
+        ([{"user_id": "other", "name": "课程顾问"}], "@课程顾问 你好", False),
+        ([{"name": "课程顾问"}], "@课程顾问 你好", False),
+        ([], "@课程顾问小王 你好", False),
+        ([], "@课程顾问-小王 你好", False),
+        ([], "请联系 user@课程顾问", False),
+        ([], "@课程顾问\u2005你好", True),
+        ([], "你好 @课程顾问", True),
+    ],
+)
+def test_old_at_me_uses_exact_member_id_or_text_token(at_list, content, expected):
+    payload = {
+        "robotId": "platform-uuid",
+        "robotName": "课程顾问",
+        "atMe": False,
+        "atList": at_list,
+        "content": content,
+    }
+    assert is_at_me(payload, mention_user_id="123456") is expected
+
+
+@pytest.mark.parametrize("marker", ["all", "@all", "notify@all", "0", "@ALL", ""])
+def test_at_me_ignores_at_all_or_empty_member_id(marker):
+    payload = {"robotId": "platform-uuid", "atMe": False, "atList": [{"uin": marker}]}
+    assert not is_at_me(payload, mention_user_id=marker)
 
 
 def test_session_id_roundtrip_and_invalid():

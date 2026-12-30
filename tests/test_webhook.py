@@ -298,6 +298,33 @@ async def test_group_without_atme_or_mention_does_not_get_synthetic_at(adapter):
 
 
 @pytest.mark.asyncio
+async def test_old_at_me_matches_only_this_robots_configured_member_id(tmp_path):
+    robot_id = "538aa401-3c24-42d9-a1ca-1e91797265ed"
+    member_id = "wm-robot-1"
+    instance = await make_adapter(
+        tmp_path,
+        yuanmei_robot_mention_ids=[f"{robot_id} = {member_id}", "bot-2=wm-robot-2"],
+    )
+    try:
+        payload = message_payload(
+            robotId=robot_id, atMe=False, atList=[{"user_id": member_id}]
+        )
+        assert await instance.webhook_callback(FakeRequest(payload=payload)) == {}
+        event = instance._event_queue.get_nowait()
+        messages = event.get_messages()
+        assert isinstance(messages[0], At)
+        assert messages[0].qq == event.get_self_id() == robot_id
+        assert event.session_id == f"{robot_id}:{payload['conversationId']}"
+
+        payload.update(eventId="evt-002", robotId="bot-2")
+        assert await instance.webhook_callback(FakeRequest(payload=payload)) == {}
+        event = instance._event_queue.get_nowait()
+        assert not any(isinstance(component, At) for component in event.get_messages())
+    finally:
+        await instance.terminate()
+
+
+@pytest.mark.asyncio
 async def test_image_payload_maps_to_image_component(adapter):
     payload = message_payload(
         msgtype="image",
