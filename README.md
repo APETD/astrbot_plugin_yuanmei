@@ -7,7 +7,7 @@
 - 插件市场 ID：`APETD/astrbot_plugin_yuanmei`
 - 源码仓库：<https://github.com/APETD/astrbot_plugin_yuanmei>
 - 发布主体：APETD（猿媒BOT）
-- 市场状态：**已通过审核并在 AstrBot 官方插件市场上架（v0.1.0，2026-12-22）**；可在 AstrBot WebUI 的插件市场搜索「猿媒BOT」安装。
+- 已在 AstrBot 官方插件市场上架。可在 AstrBot WebUI 的插件市场搜索「猿媒BOT」安装。
 
 ## 能力
 
@@ -21,7 +21,7 @@
   - 也支持按会话白名单设置「该会话全部消息交给 AstrBot」（`all` 模式），以及 AstrBot 自带的唤醒前缀。
 - 文本自动按猿媒 2000 字限制拆分（默认 1800 UTF-16 单位）；支持图片收发（本地图片会自动上传到猿媒换取公网 URL）。
 - `send_by_session` 主动消息、定时任务发送。
-- 流式输出自动合并成一条完整回复（猿媒没有流式消息编辑接口）。
+- 流式输出缓冲至完成，按原顺序发送可见的文本与图片，跳过推理和控制帧。
 - WebUI 配置字段、说明与默认值齐全；`webhook_uuid` 自动生成并保存。
 
 ## 架构
@@ -63,7 +63,7 @@ POST https://chatbot.apetd.com/api/v1/open/send
 2. 搜索 **猿媒BOT** 或插件 ID `APETD/astrbot_plugin_yuanmei`。
 3. 点击安装并启用，然后按下方步骤配置平台。
 
-> 当前状态：v0.1.0 已于 2026-12-22 通过审核并上架（[市场条目](https://cloud.astrbot.app/plugin/APETD/astrbot_plugin_yuanmei)）。也可以使用下面的 ZIP 上传安装。
+可在 [AstrBot 官方市场条目](https://cloud.astrbot.app/plugin/APETD/astrbot_plugin_yuanmei) 查看已上架版本。
 
 ### 方式二：WebUI 上传 ZIP
 
@@ -82,6 +82,8 @@ POST https://chatbot.apetd.com/api/v1/open/send
 插件在根目录的 `requirements.txt` 中声明 `httpx>=0.28.1`，WebUI 安装时由 AstrBot 处理依赖。手工复制插件目录时，用 AstrBot 运行环境的 Python 在插件目录执行 `python -m pip install -r requirements.txt`，然后重启 AstrBot 或在 WebUI 插件页重载。[AstrBot 插件开发指南](https://docs.astrbot.app/dev/star/plugin-new.html)
 
 安装完成后，`消息平台 → 新增平台` 里应出现 **猿媒BOT**（类型 `yuanmei`）。
+
+从 v0.1.3 开始，已启用的猿媒BOT 平台会随插件重载重新启动，并沿用原平台配置和 Webhook 地址。停用插件会停止其运行中的平台，重新启用后会恢复原先启用的平台。若旧版插件已处于停用状态，升级后可重启 AstrBot，让停用状态在冷启动时完整生效。
 
 ---
 
@@ -210,10 +212,11 @@ https://<你的AstrBot公网域名>/api/platform/webhook/<webhook_uuid>
 - 默认最多 **10 次**尝试：第一次失败后等 5 秒，之后 10/20/40/80/160/300/300/300 秒（上限 300 秒；若猿媒给了更长的 `Retry-After` 则尊重它），总计约 20 分钟。这覆盖了 100 条待发队列按 10 秒/条约 16.7 分钟的极端排空时间；可把 `yuanmei_max_send_attempts` 调低，但会更早放弃高峰回复。
 - 猿媒幂等键从首次尝试起 **24 小时**有效。从未尝试过的 outbox 任务即使排队超过 24 小时，重启后仍可安全做第一次发送；已经尝试过的任务在首次尝试 24 小时后不再自动重发，避免制造无法去重的重复消息（标 failed 并保留错误）。
 - 2xx 但响应不是合法 JSON、缺 `ok:true` 或缺 `messageId` 的，不会当成成功；插件保留 outbox，按可重试失败处理，并用同一幂等键确认是否为已入队。若重复请求返回 `pending/accepted`，内部标 sent（表示猿媒已受理）；若返回 `failed/uncertain/blocked/simulated`，标 failed 并保留原因，不自动重发（`uncertain` 尤其需要人工核对）。
-- 入站图片上传若最终失败，会记录错误但**继续把其后的文本写入 outbox 并发出**；文本分段也全部先落盘再等待回执，首段慢不会截断整条回复。注意：图片上传本身最多 5 次重试、尊重 `Retry-After`，它不是 outbox 任务，进程在两次上传尝试之间崩溃时不会自动恢复（可重新触发该条回复）。
+- 回复中的图片上传失败后，后续文本仍会入队。用同一源事件重试同一份图文回复时，各段保持各自的幂等键，已入队的文本会复用原记录。已准备成功的图片按内容复用原上传地址。遇到旧版队列中已被其他段占用的键时，插件会报告冲突，保留原记录供核对。
+- 图片准备阶段尊重 `Retry-After`，最多尝试 5 次。上传成功后图片才会进入可跨重启恢复的 outbox。
 - 发送失败不会变成新的入站消息；不要订阅出站状态事件给 AI 入口。
 - 文本按段落/标点拆成 ≤ `yuanmei_text_chunk_size` 的若干条，`@` 只附在第一条。图片先通过 `POST /api/v1/open/upload` 上传（png/jpeg/gif/webp，≤5MB）再发送。
-- 流式响应由 `send_streaming` 合并成一条后发送；因为猿媒没有流式编辑 API，不要期待打字机效果。
+- `send_streaming` 只收集普通消息帧，流结束后交给发送队列，图文顺序沿用 AstrBot 的消息链。
 - 猿媒本身还有同机器人约 10 秒/条、每来源 IP 120 次/分钟、待发队列 100 条的限制。插件不做绕过；长答案被拆成多条时，实际送达会慢于模型生成。建议提示模型控制回复长度。
 - AstrBot 的 `unique_session` 设置对该适配器**不生效**：会话 ID 固定为 `robotId:conversationId`，同一个群的所有成员共享一个上下文。如需按发言人隔离，需要扩展 session_id 并在 `send_by_session` 中建立目标映射（0.1.0 未做）。
 
@@ -321,13 +324,14 @@ ruff format --check .
 - 全部文本分段先落盘再等待、首段等待失败不丢后续分段、图片上传失败不阻断后续文本；
 - 图片本地文件上传后发送、调用顺序；
 - 2xx 但畸形/缺字段响应不误判为成功、400 队列满与其他 400 的区分、非成功 ack 状态不标 sent；
-- AstrBot 注册（`platform_cls_map['yuanmei']`、`PlatformMetadata`、默认配置/UI 元数据）；
+- AstrBot 平台注册、升级替换旧实例、停用和重新启用、回调地址和平台配置保留；
+- 流式帧过滤、图文顺序、同源事件重试时复用已入队的文本；
 - AstrBot HTTP 客户端对 202/429/401 和上传接口的映射（`httpx.MockTransport`）；
 - `event.send` 与 `send_by_session` 的 key/目标路由。
 
 未在本次开发中完成的外部验收：真实猿媒工作空间与真实企业微信外部群的联调、线上 HTTPS 回调链路、真实模型回复与运营配额。上线前请按上面的配置步骤逐项验收。
 
-插件发布信息：源码公开托管于 [`APETD/astrbot_plugin_yuanmei`](https://github.com/APETD/astrbot_plugin_yuanmei)（提交 `73c9a13`，tag `v0.1.0`），已于 2026-12-22 通过审核并在 [AstrBot Cloud 官方插件市场](https://cloud.astrbot.app/plugin/APETD/astrbot_plugin_yuanmei) 上架（插件 ID `APETD/astrbot_plugin_yuanmei`，官方 `plugins.json` 记录版本 `0.1.0`）。
+源码及版本记录见 [GitHub 仓库](https://github.com/APETD/astrbot_plugin_yuanmei)。已审核的插件版本见 [AstrBot Cloud 官方市场](https://cloud.astrbot.app/plugin/APETD/astrbot_plugin_yuanmei)。
 
 ---
 

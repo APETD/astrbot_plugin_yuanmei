@@ -41,7 +41,7 @@ from astrbot.core.utils.webhook_utils import log_webhook_info
 
 from .yuanmei_client import SendAck, YuanmeiAPIError, YuanmeiClient
 from .yuanmei_event import YuanmeiMessageEvent
-from .yuanmei_store import YuanmeiStore
+from .yuanmei_store import OutboxPayloadConflict, YuanmeiStore, check_outbox_payload
 
 ADAPTER_NAME = "yuanmei"
 PLUGIN_DATA_SUBDIR = "astrbot_plugin_yuanmei"
@@ -361,7 +361,7 @@ def _parse_timestamp(value: Any) -> int:
 # ---------------------------------------------------------------------------
 
 
-@register_platform_adapter(
+register_yuanmei_adapter = register_platform_adapter(
     ADAPTER_NAME,
     "猿媒BOT（企业微信外部群）Webhook 适配器",
     default_config_tmpl=YUANMEI_DEFAULT_CONFIG,
@@ -369,6 +369,8 @@ def _parse_timestamp(value: Any) -> int:
     support_streaming_message=False,
     config_metadata=YUANMEI_CONFIG_METADATA,
 )
+
+
 class YuanmeiPlatformAdapter(Platform):
     """Platform adapter bridging Yuanmei BOT webhooks and Open API."""
 
@@ -785,25 +787,11 @@ class YuanmeiPlatformAdapter(Platform):
         is_group = str(conversation_id).startswith("R:")
         pending_text: list[str] = []
         pending_at: list[str] = []
-        chunk_sequence = 0
+        chunks: list[tuple[dict[str, Any], Image | None]] = []
         queued_ids: list[int] = []
         first_error: Exception | None = None
 
-        async def enqueue_payload(payload: dict[str, Any], key: str) -> None:
-            job = await asyncio.to_thread(
-                self._store.enqueue_outbox,
-                instance_id=self._instance_id,
-                idem_key=key,
-                robot_id=str(payload.get("robotId") or ""),
-                conversation_id=str(payload.get("conversationId") or ""),
-                payload=payload,
-            )
-            queued_ids.append(int(job["id"]))
-            self._ensure_worker()
-            self._outbox_wakeup.set()
-
-        async def flush_text() -> None:
-            nonlocal chunk_sequence
+        def flush_text() -> None:
             text = "".join(pending_text)
             pending_text.clear()
             at_ids = self._normalize_at_ids(
@@ -812,9 +800,7 @@ class YuanmeiPlatformAdapter(Platform):
             pending_at.clear()
             if not text.strip():
                 return
-            chunks = split_text(text, self._text_chunk_size)
-            for index, chunk in enumerate(chunks):
-                chunk_sequence += 1
+            for index, chunk in enumerate(split_text(text, self._text_chunk_size)):
                 payload: dict[str, Any] = {
                     "robotId": robot_id,
                     "conversationId": conversation_id,
@@ -823,9 +809,7 @@ class YuanmeiPlatformAdapter(Platform):
                 }
                 if index == 0 and at_ids:
                     payload["atUserIds"] = at_ids
-                await enqueue_payload(
-                    payload, self._outbound_key(source_key, chunk_sequence)
-                )
+                chunks.append((payload, None))
 
         for component in chain:
             if isinstance(component, Plain):
@@ -839,24 +823,13 @@ class YuanmeiPlatformAdapter(Platform):
                 if is_group and qq and qq != "all":
                     pending_at.append(qq)
             elif isinstance(component, Image):
-                await flush_text()
-                try:
-                    url = await self._upload_image(component, robot_id)
-                except Exception as exc:  # noqa: BLE001 - keep following segments
-                    logger.error("猿媒BOT 图片准备失败，将继续发送后续文本: %s", exc)
-                    if first_error is None:
-                        first_error = exc
-                    continue
-                chunk_sequence += 1
+                flush_text()
                 payload = {
                     "robotId": robot_id,
                     "conversationId": conversation_id,
                     "type": "image",
-                    "imageUrl": url,
                 }
-                await enqueue_payload(
-                    payload, self._outbound_key(source_key, chunk_sequence)
-                )
+                chunks.append((payload, component))
             else:
                 logger.warning(
                     "猿媒BOT 适配器暂不支持消息段 %s，已忽略",
@@ -866,7 +839,71 @@ class YuanmeiPlatformAdapter(Platform):
                         type(component).__name__,
                     ),
                 )
-        await flush_text()
+        flush_text()
+
+        # Allocate every logical position before any image preparation can fail.
+        keys = [
+            self._outbound_key(source_key, sequence)
+            for sequence in range(1, len(chunks) + 1)
+        ]
+        existing = (
+            await asyncio.to_thread(
+                self._store.get_outbox_by_keys, self._instance_id, keys
+            )
+            if source_key and keys
+            else {}
+        )
+        # Older versions used a failed image's key for the next chunk. Detect
+        # such conflicts before inserting any of the affected reply again.
+        for key, (payload, image) in zip(keys, chunks):
+            if key in existing:
+                check_outbox_payload(
+                    existing[key],
+                    payload,
+                    robot_id=robot_id,
+                    conversation_id=conversation_id,
+                    before_image_upload=image is not None,
+                )
+
+        for key, (payload, image) in zip(keys, chunks):
+            image_sha256 = None
+            if image is not None:
+                try:
+                    data, mime = await self._read_image(image)
+                    image_sha256 = hashlib.sha256(data).hexdigest()
+                    prior_job = existing.get(key)
+                    if prior_job is not None and prior_job["image_sha256"] is not None:
+                        check_outbox_payload(
+                            prior_job,
+                            payload,
+                            robot_id=robot_id,
+                            conversation_id=conversation_id,
+                            image_sha256=image_sha256,
+                        )
+                        payload = json.loads(prior_job["payload_json"])
+                    else:
+                        payload["imageUrl"] = await self._upload_image(
+                            data, mime, robot_id
+                        )
+                except OutboxPayloadConflict:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - keep following segments
+                    logger.error("猿媒BOT 图片准备失败，将继续发送后续文本: %s", exc)
+                    if first_error is None:
+                        first_error = exc
+                    continue
+            job = await asyncio.to_thread(
+                self._store.enqueue_outbox,
+                instance_id=self._instance_id,
+                idem_key=key,
+                robot_id=robot_id,
+                conversation_id=conversation_id,
+                payload=payload,
+                image_sha256=image_sha256,
+            )
+            queued_ids.append(int(job["id"]))
+            self._ensure_worker()
+            self._outbox_wakeup.set()
 
         if queued_ids:
             deadline = asyncio.get_running_loop().time() + self._send_wait_seconds
@@ -904,7 +941,7 @@ class YuanmeiPlatformAdapter(Platform):
                 break
         return result
 
-    async def _upload_image(self, component: Image, robot_id: str) -> str:
+    async def _read_image(self, component: Image) -> tuple[bytes, str]:
         try:
             path = Path(await component.convert_to_file_path())
             data = await asyncio.to_thread(path.read_bytes)
@@ -917,6 +954,9 @@ class YuanmeiPlatformAdapter(Platform):
         mime = detect_image_mime(data)
         if mime is None:
             raise RuntimeError("猿媒仅支持 PNG/JPEG/GIF/WEBP 图片")
+        return data, mime
+
+    async def _upload_image(self, data: bytes, mime: str, robot_id: str) -> str:
         last_error: YuanmeiAPIError | None = None
         upload_attempts = 5
         for attempt in range(1, upload_attempts + 1):

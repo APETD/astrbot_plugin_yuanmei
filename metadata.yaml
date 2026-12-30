@@ -1,6 +1,6 @@
 name: astrbot_plugin_yuanmei
 author: APETD
-version: "0.1.2"
+version: "0.1.3"
 desc: 将猿媒BOT（企业微信外部群机器人）接入 AstrBot 的平台适配器：签名 Webhook 入站、Agent 处理、猿媒开放 API 回复。
 repo: https://github.com/APETD/astrbot_plugin_yuanmei
 display_name: 猿媒BOT

@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS outbox (
     robot_id TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
     payload_json TEXT NOT NULL,
+    image_sha256 TEXT,
     status TEXT NOT NULL DEFAULT 'pending',
     attempts INTEGER NOT NULL DEFAULT 0,
     first_attempt_at REAL,
@@ -52,6 +53,48 @@ CREATE INDEX IF NOT EXISTS idx_outbox_due
 
 TERMINAL_OUTBOX_STATUSES = ("sent", "failed")
 DEFAULT_OUTBOX_RETENTION_SECONDS = 7 * 24 * 60 * 60
+
+
+class OutboxPayloadConflict(RuntimeError):
+    """An idempotency key already identifies a different payload."""
+
+
+def check_outbox_payload(
+    job: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    robot_id: str,
+    conversation_id: str,
+    image_sha256: str | None = None,
+    before_image_upload: bool = False,
+) -> None:
+    stored = json.loads(job["payload_json"])
+    expected = payload.copy()
+    stored_digest = job["image_sha256"]
+    matching_digest = image_sha256 is not None and image_sha256 == stored_digest
+    conflicting_digest = (
+        image_sha256 is not None and stored_digest is not None and not matching_digest
+    )
+    if (
+        isinstance(stored, dict)
+        and expected.get("type") == stored.get("type") == "image"
+        and (before_image_upload or matching_digest)
+        and isinstance(stored.get("imageUrl"), str)
+        and stored["imageUrl"]
+    ):
+        # Preflight compares the operation before media preparation. A known
+        # byte digest can also match an image whose upload URL has changed.
+        stored.pop("imageUrl")
+        expected.pop("imageUrl", None)
+    if (
+        job["robot_id"] != robot_id
+        or job["conversation_id"] != conversation_id
+        or conflicting_digest
+        or stored != expected
+    ):
+        raise OutboxPayloadConflict(
+            f"猿媒 outbox 幂等键已关联不同的消息内容（任务 {job['id']}）"
+        )
 
 
 class YuanmeiStore:
@@ -73,14 +116,21 @@ class YuanmeiStore:
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.executescript(_SCHEMA)
-            columns = {
-                row["name"]
-                for row in self._conn.execute("PRAGMA table_info(outbox)").fetchall()
-            }
-            if "first_attempt_at" not in columns:
-                self._conn.execute(
-                    "ALTER TABLE outbox ADD COLUMN first_attempt_at REAL"
-                )
+            # Serialize migrations when adapters open the same database together.
+            self._conn.execute("BEGIN IMMEDIATE")
+            with self._conn:
+                columns = {
+                    row["name"]
+                    for row in self._conn.execute("PRAGMA table_info(outbox)")
+                }
+                if "first_attempt_at" not in columns:
+                    self._conn.execute(
+                        "ALTER TABLE outbox ADD COLUMN first_attempt_at REAL"
+                    )
+                if "image_sha256" not in columns:
+                    self._conn.execute(
+                        "ALTER TABLE outbox ADD COLUMN image_sha256 TEXT"
+                    )
 
     # ------------------------------------------------------------------ inbound
     def record_inbound(
@@ -124,13 +174,10 @@ class YuanmeiStore:
         robot_id: str,
         conversation_id: str,
         payload: dict[str, Any],
+        image_sha256: str | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
-        """Insert a job, or return the existing job with the same key.
-
-        The key is generated once per logical outbound message, not once per
-        retry.  Reusing the returned job is therefore what makes retries safe.
-        """
+        """Insert a job or reuse the original row for the same logical payload."""
 
         timestamp = time.time() if now is None else now
         payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -141,15 +188,16 @@ class YuanmeiStore:
             )
             self._conn.execute(
                 "INSERT OR IGNORE INTO outbox "
-                "(instance_id, idem_key, robot_id, conversation_id, payload_json, "
+                "(instance_id, idem_key, robot_id, conversation_id, payload_json, image_sha256, "
                 " status, attempts, next_attempt_at, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, 'pending', 0, 0, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, 0, ?, ?)",
                 (
                     instance_id,
                     idem_key,
                     robot_id,
                     conversation_id,
                     payload_json,
+                    image_sha256,
                     timestamp,
                     timestamp,
                 ),
@@ -160,7 +208,33 @@ class YuanmeiStore:
             ).fetchone()
         if row is None:  # pragma: no cover - a concurrent cleanup made it vanish
             raise RuntimeError("failed to enqueue Yuanmei outbox job")
-        return dict(row)
+        job = dict(row)
+        check_outbox_payload(
+            job,
+            payload,
+            robot_id=robot_id,
+            conversation_id=conversation_id,
+            image_sha256=image_sha256,
+        )
+        return job
+
+    def get_outbox_by_keys(
+        self, instance_id: str, keys: list[str]
+    ) -> dict[str, dict[str, Any]]:
+        """Find outstanding or retained jobs for the requested logical positions."""
+
+        cutoff = time.time() - DEFAULT_OUTBOX_RETENTION_SECONDS
+        jobs = {}
+        with self._lock:
+            for key in keys:
+                row = self._conn.execute(
+                    "SELECT * FROM outbox WHERE instance_id = ? AND idem_key = ? "
+                    "AND (status NOT IN ('sent', 'failed') OR updated_at >= ?)",
+                    (instance_id, key, cutoff),
+                ).fetchone()
+                if row is not None:
+                    jobs[key] = dict(row)
+        return jobs
 
     def get_outbox(self, outbox_id: int) -> dict[str, Any] | None:
         with self._lock:

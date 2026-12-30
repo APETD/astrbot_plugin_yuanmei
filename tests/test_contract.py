@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import yaml
+from astrbot.core.platform.manager import PlatformManager
 from astrbot_plugin_yuanmei import __version__
 
 
@@ -12,7 +14,7 @@ def test_metadata_yaml_has_required_fields():
     assert metadata["name"] == "astrbot_plugin_yuanmei"
     assert metadata["author"] == "APETD"
     assert metadata["repo"] == "https://github.com/APETD/astrbot_plugin_yuanmei"
-    assert metadata["version"] == __version__ == "0.1.2"
+    assert metadata["version"] == __version__ == "0.1.3"
     assert metadata["desc"]
     assert metadata["category"] == "platform_adapter"
     assert metadata["astrbot_version"] == ">=4.30.5,<5"
@@ -24,10 +26,11 @@ def test_root_requirements_declares_httpx():
     assert "httpx>=0.28.1" in requirements.splitlines()
 
 
-def test_plugin_main_import_registers_yuanmei_platform():
-    # Importing main.py is how AstrBot loads the plugin.
+async def test_active_star_registers_yuanmei_platform():
+    from asyncio import Queue
+
     from astrbot.core.platform.register import platform_cls_map, platform_registry
-    from astrbot_plugin_yuanmei.main import YuanmeiBridgePlugin  # noqa: F401
+    from astrbot_plugin_yuanmei.main import YuanmeiBridgePlugin
     from astrbot_plugin_yuanmei.yuanmei_adapter import (
         ADAPTER_NAME,
         YUANMEI_CONFIG_METADATA,
@@ -35,12 +38,20 @@ def test_plugin_main_import_registers_yuanmei_platform():
         YuanmeiPlatformAdapter,
     )
 
-    assert platform_cls_map[ADAPTER_NAME] is YuanmeiPlatformAdapter
-    metadata = next(item for item in platform_registry if item.name == ADAPTER_NAME)
-    assert metadata.support_streaming_message is False
-    assert metadata.default_config_tmpl["unified_webhook_mode"] is True
-    assert metadata.config_metadata == YUANMEI_CONFIG_METADATA
-    assert "webhook_uuid" in YUANMEI_DEFAULT_CONFIG
+    manager = PlatformManager({"platform": [], "platform_settings": {}}, Queue())
+    plugin = YuanmeiBridgePlugin(SimpleNamespace(platform_manager=manager))
+    assert ADAPTER_NAME not in platform_cls_map
+    await plugin.initialize()
+    try:
+        assert platform_cls_map[ADAPTER_NAME] is YuanmeiPlatformAdapter
+        metadata = next(item for item in platform_registry if item.name == ADAPTER_NAME)
+        assert metadata.support_streaming_message is False
+        assert metadata.default_config_tmpl["unified_webhook_mode"] is True
+        assert metadata.config_metadata == YUANMEI_CONFIG_METADATA
+        assert "webhook_uuid" in YUANMEI_DEFAULT_CONFIG
+    finally:
+        await plugin.terminate()
+    assert ADAPTER_NAME not in platform_cls_map
 
 
 def test_state_database_paths_do_not_collide_after_sanitizing_ids():

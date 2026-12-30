@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING
 
 from astrbot.api.event import AstrMessageEvent, MessageChain
+from astrbot.api.message_components import Image, Plain
 
 if TYPE_CHECKING:
     from .yuanmei_adapter import YuanmeiPlatformAdapter
@@ -66,19 +67,22 @@ class YuanmeiMessageEvent(AstrMessageEvent):
     ) -> None:
         """Collapse a stream into one non-streaming Yuanmei reply.
 
-        Yuanmei has no streaming message-edit API.  Even when a user globally
-        enables streaming in AstrBot, this adapter sends the completed answer
-        once instead of silently dropping chunks.
+        Yuanmei has no streaming message-edit API and buffers the completed
+        answer for either AstrBot fallback setting.
         """
 
-        buffer: MessageChain | None = None
+        buffer = MessageChain()
         async for chain in generator:
-            if buffer is None:
-                buffer = chain
-            else:
+            # AstrBot yields visible content in untyped chains. Typed frames
+            # can contain reasoning, tool metadata, or base64 audio as Plain.
+            if chain.type is None:
                 buffer.chain.extend(chain.chain)
-        if buffer is None:
-            return None
-        buffer.squash_plain()
-        await self.send(buffer)
-        return await super().send_streaming(generator, use_fallback)
+
+        if any(
+            isinstance(component, Image)
+            or (isinstance(component, Plain) and component.text.strip())
+            for component in buffer.chain
+        ):
+            # The outbox joins text in order and flushes it before each image.
+            # send() also records the delivery metric and sent flag.
+            await self.send(buffer)

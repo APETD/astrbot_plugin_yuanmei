@@ -2,14 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import sqlite3
 import time
 from typing import Any
 
 import pytest
 import pytest_asyncio
 from astrbot.api.message_components import At, AtAll, Image, Plain
-from astrbot_plugin_yuanmei.yuanmei_adapter import YuanmeiPlatformAdapter
+from astrbot_plugin_yuanmei.yuanmei_adapter import (
+    YuanmeiPlatformAdapter,
+    make_idempotency_key,
+)
 from astrbot_plugin_yuanmei.yuanmei_client import SendAck, YuanmeiAPIError
+from astrbot_plugin_yuanmei.yuanmei_store import OutboxPayloadConflict, YuanmeiStore
 
 SECRET = "whsec_unit_test"
 
@@ -250,8 +255,6 @@ async def test_permanent_send_failure_is_not_retried(adapter):
 
 @pytest.mark.asyncio
 async def test_store_inbound_dedupe_ttl_and_outbox_idempotency(tmp_path):
-    from astrbot_plugin_yuanmei.yuanmei_store import YuanmeiStore
-
     store = YuanmeiStore(tmp_path / "store.sqlite3")
     try:
         assert store.record_inbound("k1", now=100.0, ttl_seconds=100) is True
@@ -273,11 +276,20 @@ async def test_store_inbound_dedupe_ttl_and_outbox_idempotency(tmp_path):
             idem_key="key1",
             robot_id="b",
             conversation_id="R:1",
-            payload={"a": 999},
+            payload={"a": 1},
             now=101.0,
         )
         assert job1["id"] == job2["id"]
         assert job2["payload_json"] == '{"a":1}'
+        with pytest.raises(OutboxPayloadConflict):
+            store.enqueue_outbox(
+                instance_id="i1",
+                idem_key="key1",
+                robot_id="b",
+                conversation_id="R:1",
+                payload={"a": 999},
+                now=101.0,
+            )
         claimed = store.claim_next_outbox(now=100.0)
         assert claimed and claimed["status"] == "sending"
         assert store.reset_sending(now=102.0) == 1
@@ -290,6 +302,44 @@ async def test_store_inbound_dedupe_ttl_and_outbox_idempotency(tmp_path):
             now=103.0,
         )
         assert store.get_outbox(job1["id"])["status"] == "sent"
+    finally:
+        store.close()
+
+
+def test_store_upgrades_legacy_image_without_rebinding_its_key(tmp_path):
+    path = tmp_path / "legacy.sqlite3"
+    store = YuanmeiStore(path)
+    route = {"instance_id": "i1", "robot_id": "b", "conversation_id": "R:1"}
+    payload = {
+        "robotId": "b",
+        "conversationId": "R:1",
+        "type": "image",
+        "imageUrl": "https://public.example.test/original.png",
+    }
+    try:
+        original = store.enqueue_outbox(**route, idem_key="key1", payload=payload)
+    finally:
+        store.close()
+
+    with sqlite3.connect(path) as conn:
+        conn.execute("ALTER TABLE outbox DROP COLUMN image_sha256")
+    conn.close()
+
+    store = YuanmeiStore(path)
+    try:
+        reused = store.enqueue_outbox(
+            **route, idem_key="key1", payload=payload, image_sha256="digest"
+        )
+        assert reused["id"] == original["id"]
+        assert reused["image_sha256"] is None
+        with pytest.raises(OutboxPayloadConflict):
+            store.enqueue_outbox(
+                **route,
+                idem_key="key1",
+                payload={**payload, "imageUrl": "https://public.example.test/new.png"},
+                image_sha256="digest",
+            )
+        assert store.get_outbox(original["id"]) == reused
     finally:
         store.close()
 
@@ -320,7 +370,7 @@ async def test_all_chunks_are_persisted_before_waiting(adapter, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_image_upload_failure_does_not_block_following_text(adapter, tmp_path):
+async def test_failed_image_replay_sends_only_the_missing_image(adapter, tmp_path):
     png = base64.b64decode(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
     )
@@ -328,23 +378,87 @@ async def test_image_upload_failure_does_not_block_following_text(adapter, tmp_p
     path.write_bytes(png)
     sent: list[tuple[dict, str]] = []
     install_fake_send(adapter, sent)
+    upload_attempts = 0
 
-    async def failing_upload(data: bytes, content_type: str, *, robot_id: str = ""):
-        raise RuntimeError("simulated upload outage")
+    async def flaky_upload(data: bytes, content_type: str, *, robot_id: str = ""):
+        nonlocal upload_attempts
+        upload_attempts += 1
+        if upload_attempts == 1:
+            raise RuntimeError("simulated upload outage")
+        return f"https://public.example.test/up-{upload_attempts}.png"
 
-    adapter._client.upload_image = failing_upload  # type: ignore[method-assign]
+    adapter._client.upload_image = flaky_upload  # type: ignore[method-assign]
+    reply = {
+        "robot_id": "bot-1",
+        "conversation_id": "R:group-1",
+        "chain": [Plain(text="前"), Image.fromFileSystem(str(path)), Plain(text="后")],
+        "source_key": "evt-upload-fail:1",
+    }
     with pytest.raises(RuntimeError, match="simulated upload outage"):
-        await adapter.deliver_chain(
-            robot_id="bot-1",
-            conversation_id="R:group-1",
-            chain=[Plain(text="前"), Image.fromFileSystem(str(path)), Plain(text="后")],
-            source_key="evt-upload-fail:1",
-        )
-    for _ in range(100):
-        if len(sent) >= 2:
-            break
-        await asyncio.sleep(0.02)
+        await adapter.deliver_chain(**reply)
     assert [p["content"] for p, _ in sent] == ["前", "后"]
+    await adapter.deliver_chain(**reply)
+    await adapter.deliver_chain(**reply)
+    assert upload_attempts == 2
+    assert [p["type"] for p, _ in sent] == ["text", "text", "image"]
+    assert sent[2][0]["imageUrl"] == "https://public.example.test/up-2.png"
+    assert [key for _, key in sent] == [
+        make_idempotency_key(adapter._instance_id, reply["source_key"], i)
+        for i in (1, 3, 2)
+    ]
+
+    path.write_bytes(png + b"different image bytes")
+    with pytest.raises(OutboxPayloadConflict):
+        await adapter.deliver_chain(**reply)
+    assert len(sent) == 3
+    assert upload_attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_legacy_shifted_rows_do_not_lose_or_duplicate_queued_text(
+    adapter, tmp_path
+):
+    sent: list[tuple[dict, str]] = []
+    install_fake_send(adapter, sent)
+    robot_id = "bot-1"
+    conversation_id = "R:group-1"
+    source_key = "evt-legacy-shift:1"
+    # Legacy submissions used key 2 for the second text after image prep failed.
+    rows = []
+    for sequence, content in enumerate(("前", "后"), start=1):
+        rows.append(
+            adapter._store.enqueue_outbox(
+                instance_id=adapter._instance_id,
+                idem_key=make_idempotency_key(
+                    adapter._instance_id, source_key, sequence
+                ),
+                robot_id=robot_id,
+                conversation_id=conversation_id,
+                payload={
+                    "robotId": robot_id,
+                    "conversationId": conversation_id,
+                    "type": "text",
+                    "content": content,
+                },
+            )
+        )
+    with pytest.raises(OutboxPayloadConflict):
+        await adapter.deliver_chain(
+            robot_id=robot_id,
+            conversation_id=conversation_id,
+            chain=[
+                Plain(text="前"),
+                Image.fromFileSystem(str(tmp_path / "not-read.png")),
+                Plain(text="后"),
+            ],
+            source_key=source_key,
+        )
+    for row in rows:
+        claimed = adapter._store.claim_next_outbox()
+        assert claimed is not None and claimed["id"] == row["id"]
+        await adapter._process_outbox_job(claimed)
+    assert adapter._store.claim_next_outbox() is None
+    assert [payload["content"] for payload, _ in sent] == ["前", "后"]
 
 
 @pytest.mark.asyncio
@@ -439,8 +553,6 @@ async def test_send_window_counts_from_first_attempt_not_queue_creation(adapter)
 
 
 def test_store_claims_are_isolated_by_instance_and_track_first_attempt(tmp_path):
-    from astrbot_plugin_yuanmei.yuanmei_store import YuanmeiStore
-
     store = YuanmeiStore(tmp_path / "isolation.sqlite3")
     try:
         job_a = store.enqueue_outbox(
