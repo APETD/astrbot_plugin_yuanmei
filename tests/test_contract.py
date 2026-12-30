@@ -12,10 +12,16 @@ def test_metadata_yaml_has_required_fields():
     assert metadata["name"] == "astrbot_plugin_yuanmei"
     assert metadata["author"] == "APETD"
     assert metadata["repo"] == "https://github.com/APETD/astrbot_plugin_yuanmei"
-    assert metadata["version"] == __version__ == "0.1.1"
+    assert metadata["version"] == __version__ == "0.1.2"
     assert metadata["desc"]
     assert metadata["category"] == "platform_adapter"
     assert metadata["astrbot_version"] == ">=4.30.5,<5"
+
+
+def test_root_requirements_declares_httpx():
+    root = Path(__file__).resolve().parents[1]
+    requirements = (root / "requirements.txt").read_text(encoding="utf-8")
+    assert "httpx>=0.28.1" in requirements.splitlines()
 
 
 def test_plugin_main_import_registers_yuanmei_platform():

@@ -67,7 +67,7 @@ POST https://chatbot.apetd.com/api/v1/open/send
 
 ### 方式二：WebUI 上传 ZIP
 
-1. 从 [GitHub Releases](https://github.com/APETD/astrbot_plugin_yuanmei/releases) 或本项目交付目录获取 `astrbot_plugin_yuanmei-0.1.0.zip`。
+1. 从 [GitHub Releases](https://github.com/APETD/astrbot_plugin_yuanmei/releases) 或本项目交付目录获取目标版本的插件 ZIP。
 2. 打开 AstrBot WebUI → `插件` → `安装插件` → 上传 ZIP。
 3. 启用 `猿媒BOT` 插件并重载。
 
@@ -79,7 +79,7 @@ POST https://chatbot.apetd.com/api/v1/open/send
 <AstrBot>/data/plugins/astrbot_plugin_yuanmei/
 ```
 
-重启 AstrBot 或在 WebUI 插件页重载。插件不需要额外第三方 pip 依赖（使用 AstrBot 自带的 `httpx`）。
+插件在根目录的 `requirements.txt` 中声明 `httpx>=0.28.1`，WebUI 安装时由 AstrBot 处理依赖。手工复制插件目录时，用 AstrBot 运行环境的 Python 在插件目录执行 `python -m pip install -r requirements.txt`，然后重启 AstrBot 或在 WebUI 插件页重载。[AstrBot 插件开发指南](https://docs.astrbot.app/dev/star/plugin-new.html)
 
 安装完成后，`消息平台 → 新增平台` 里应出现 **猿媒BOT**（类型 `yuanmei`）。
 
